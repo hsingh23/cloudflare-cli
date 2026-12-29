@@ -1,5 +1,4 @@
 import { join } from 'path';
-import { homedir } from 'os';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import type { CloudflareZone, DNSRecord, ZoneCache } from './types';
 
@@ -71,39 +70,29 @@ export class CloudflareClient {
 
     async getZoneId(domain: string): Promise<string> {
         // 1. Try cache first
-        let cache = this.loadCache();
-        if (cache) {
-            // Find exact match or ending with domain (naive approach, refined below)
-            // Actually we need to match the zone name.
-            // e.g. record 'sub.example.com' belongs to zone 'example.com'
-            // We search for the longest matching zone name ending.
-            const parts = domain.split('.');
-            // Try sub.example.com, then example.com, then com (unlikely)
+        const cached = this.findZone(this.loadCache()?.zones ?? [], domain);
+        if (cached) return cached.id;
 
-            // We will iterate from full domain down to top level
-            for (let i = 0; i < parts.length - 1; i++) {
-                const potentialZone = parts.slice(i).join('.');
-                const found = cache.zones.find(z => z.name === potentialZone);
-                if (found) return found.id;
-            }
-        }
-
-        // 2. If not found in cache or cache missing, refresh cache? 
-        // The requirement says: "if I am talking about adding these records to a domain that's not in the cache, then call the API to list the zones"
-
+        // 2. The zone may be newer than the cache, so refresh it once
         console.log(`Domain ${domain} not matched in cache. Refreshing zones...`);
         const zones = await this.getAllZones();
         this.saveCache(zones);
 
-        // Retry search
+        const found = this.findZone(zones, domain);
+        if (found) return found.id;
+
+        throw new Error(`No zone found for domain: ${domain}`);
+    }
+
+    // Longest zone name that ends the domain: sub.example.com, then example.com
+    private findZone(zones: CloudflareZone[], domain: string): CloudflareZone | undefined {
         const parts = domain.split('.');
         for (let i = 0; i < parts.length - 1; i++) {
             const potentialZone = parts.slice(i).join('.');
             const found = zones.find(z => z.name === potentialZone);
-            if (found) return found.id;
+            if (found) return found;
         }
-
-        throw new Error(`No zone found for domain: ${domain}`);
+        return undefined;
     }
 
     async getDNSRecords(zoneId: string, name: string, type?: string): Promise<DNSRecord[]> {
@@ -122,8 +111,9 @@ export class CloudflareClient {
     }
 
     async updateDNSRecord(zoneId: string, recordId: string, record: Partial<DNSRecord>) {
+        // PATCH keeps what we don't send, such as the record's comment and tags; PUT would clear it
         return this.fetchAPI(`/zones/${zoneId}/dns_records/${recordId}`, {
-            method: 'PUT',
+            method: 'PATCH',
             body: JSON.stringify(record),
         });
     }
@@ -144,23 +134,11 @@ export class CloudflareClient {
         });
     }
 
-    async listRedirectRules(zoneId: string): Promise<any[]> {
-        try {
-            const data = await this.fetchAPI(`/zones/${zoneId}/rulesets/phases/http_request_dynamic_redirect/entrypoint`);
-            return data.result?.rules || [];
-        } catch (e: any) {
-            // If no ruleset exists yet, return empty
-            if (e.message?.includes('could not find a phase entry point ruleset')) {
-                return [];
-            }
-            throw e;
-        }
-    }
-
-    async createRedirectRule(zoneId: string, zoneName: string, fromHost: string, toHost: string, preservePath: boolean = true, statusCode: number = 301) {
+    async createRedirectRule(zoneId: string, fromHost: string, toHost: string, preservePath: boolean = true, statusCode: number = 301) {
         console.log(`Creating redirect rule: ${fromHost} -> ${toHost}...`);
 
         const ruleName = `Redirect ${fromHost} to ${toHost}`;
+        const hostMatch = `http.host eq "${fromHost}"`;
 
         const newRule = {
             action: 'redirect',
@@ -175,7 +153,7 @@ export class CloudflareClient {
                     preserve_query_string: true,
                 },
             },
-            expression: `(http.host eq "${fromHost}")`,
+            expression: `(${hostMatch})`,
             description: ruleName,
             enabled: true,
         };
@@ -199,9 +177,9 @@ export class CloudflareClient {
                 const data = await this.fetchAPI(`/zones/${zoneId}/rulesets/phases/http_request_dynamic_redirect/entrypoint`);
                 const existingRuleset = data.result;
 
-                // Check if rule already exists
+                // Only a rule for the whole host is ours to replace. One that also checks the path is a different redirect.
                 const existingRule = existingRuleset.rules?.find((r: any) =>
-                    r.expression?.includes(`http.host eq "${fromHost}"`) ||
+                    [hostMatch, newRule.expression].includes(r.expression) ||
                     r.description === ruleName
                 );
 

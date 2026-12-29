@@ -88,7 +88,7 @@ Run `cloudflare-cli --help` for the full command reference.
 | Type | Default | Reason |
 |------|---------|--------|
 | A, AAAA, CNAME | Proxied | Protects origin |
-| MX, TXT, SRV, NS | Not proxied | Needs direct access |
+| MX, TXT, SRV, NS and all others | Not proxied | Needs direct access |
 
 **Important**: Custom TTL values automatically disable proxy, since Cloudflare forces proxied records to use TTL "Auto" (1 second). If you specify `--ttl` with a value > 1, proxy will be auto-disabled unless you explicitly set `--proxied true` (which will trigger a warning).
 

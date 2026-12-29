@@ -4,7 +4,7 @@
 
 ## Decision
 
-The CLI has an empty `dependencies` field. Command-line parsing is a hand-rolled `process.argv` parser (`getFlag`/`hasFlag` + `showHelp` + a `main()` switch), and batch-file parsing uses Bun's built-in `Bun.YAML.parse`, `Bun.TOML.parse`, and `Bun.JSON5.parse`. Only `@types/bun` remains as a dev dependency and `typescript ^5` as a peer.
+The CLI has an empty `dependencies` field. Command-line parsing uses Node's built-in `util.parseArgs` with a flag list per command (it replaced a hand-rolled `getFlag`/`hasFlag` parser that ignored misspelled flags), plus `showHelp` and a `main()` switch, and batch-file parsing uses Bun's built-in `Bun.YAML.parse`, `Bun.TOML.parse`, and `Bun.JSON5.parse`. Only `@types/bun` remains as a dev dependency and `typescript ^5` as a peer.
 
 ## Context
 
@@ -14,5 +14,5 @@ The initial commit was built conventionally with `cac` for args and the `yaml`/`
 
 - `bun install` is effectively a no-op; `bun src/cli.ts` runs from a fresh clone immediately.
 - New feature requests must be met with Bun/Node built-ins only — adding an npm runtime dependency violates a documented product promise (see AGENTS.md).
-- The custom parser is minimal on purpose: flags are always `--name value` booleans/strings, no short flags, no negation except explicit ones like `--no-preserve-path`.
+- Parsing is minimal on purpose: flags are always `--name value` booleans/strings, no short flags, no negation except explicit ones like `--no-preserve-path`.
 - Error handling consolidated into a single `main().catch` instead of per-command try/catch.

@@ -9,22 +9,23 @@ bun install                     # one-time; only dev deps (@types/bun)
 bun src/cli.ts --help           # run the CLI directly (no build step needed)
 bun link                        # expose `cloudflare-cli` globally (optional)
 bunx tsc --noEmit               # type-check (peer dep typescript ^5)
+bun test                        # runs the CLI against an in-memory Cloudflare, no token or network needed
 bun build --compile --outfile bin/cloudflare-cli src/cli.ts   # standalone binary (bin/ is git-ignored)
 ```
 
-There are no tests and no lint config in this repo. Verification is manual: `--help`, plus type-check.
+There is no lint config in this repo. Tests live in `tests/`: `cli.test.ts` starts the real CLI with `fake-cloudflare.ts` preloaded, which replaces `fetch`.
 
 ## Verify your changes
 
-1. `bunx tsc --noEmit` must pass.
+1. `bunx tsc --noEmit` and `bun test` must pass.
 2. `bun src/cli.ts --help` must print the full command reference.
-3. For command-logic changes, dry-run against the real API only if a token is available (`CLOUDFLARE_API_TOKEN` or `~/.config/cloudflare-cli/token`); otherwise review the code path and arg parsing (`getFlag` / `hasFlag`) by hand.
+3. For command-logic changes, dry-run against the real API only if a token is available (`CLOUDFLARE_API_TOKEN` or `~/.config/cloudflare-cli/token`); otherwise cover the change in `tests/cli.test.ts`.
 4. Never run commands that mutate DNS/redirect state unless explicitly asked. Listing (`bun src/cli.ts list example.com`) is the safest live check.
 
 ## Architecture map
 
 ```
-src/cli.ts        CLI entry. Hand-rolled argv parser (getFlag/hasFlag), showHelp(),
+src/cli.ts        CLI entry. Flags per command in COMMAND_FLAGS (util.parseArgs), showHelp(),
                   main() switch dispatching: init | add/add-record | batch | list |
                   delete | purge | redirect. Single main().catch error handler.
 src/cloudflare.ts CloudflareClient class = the only place that talks to the Cloudflare
@@ -58,6 +59,7 @@ Key flows:
 - **Secrets:** never commit API tokens, `.env*` files, or real DNS configs (`hostinger-email.yaml` is git-ignored for this reason). The token file must keep mode 0600.
 - **`add` is upsert, `delete` matches by content** (not by name+type), and deletes every match. Warn users before bulk deletes.
 - **Batch files** must contain an array of records (TOML may wrap them under a `records` key). Unknown extensions fall back to JSON parsing.
+- **An unknown or empty flag must stay an error.** `purge` with no flags clears the whole zone, so a dropped `--files` would too.
 - **Redirect rules are idempotent-ish**: the client creates a "Dynamic Redirects" phase ruleset on first use and PUTs the full rule list afterwards — concurrent edits from the dashboard can be overwritten.
 - `.agent/` contains agent-facing docs that are currently staged for deletion by the repo owner — do not "restore" them without being asked.
 

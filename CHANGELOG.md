@@ -7,6 +7,16 @@ All notable changes to this project are documented here, newest first.
 > authors, and dates are byte-identical to the previous history; only commit messages (and
 > therefore commit hashes) changed. The entries below reference the post-rewrite hashes.
 
+## 2026-12-29
+
+- fix: stop a wrong flag from purging the whole zone
+  - Unknown, misspelled or empty flags are errors, and `--flag=value` works. Before, `purge example.com --file x`, `--files=x`, `--files ""` and `--help` all purged everything.
+  - `redirect` no longer replaces a dashboard rule that matches the same host plus a path, and refuses addresses with `https://` or a path, and loops.
+  - Updates keep a record's comment and tags. `add` finds the existing record whatever case the name is typed in.
+  - `batch` turns the proxy off for a custom TTL, as `add` and the README say. `add` accepts flags without a type.
+  - `init --token` sets mode 0600 on a token file that already exists.
+  - First tests: `bun test`.
+
 ## 2026-02-02
 
 - **26fd794** — Add redirect command for apex-to-www redirects via Cloudflare Rulesets API
