@@ -2,7 +2,8 @@
 import { CloudflareClient } from './cloudflare';
 import { join } from 'path';
 import { homedir } from 'os';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { parseArgs } from 'util';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
 
 const CONFIG_DIR = join(homedir(), '.config', 'cloudflare-cli');
 const TOKEN_FILE = join(CONFIG_DIR, 'token');
@@ -22,6 +23,7 @@ function saveToken(token: string) {
         mkdirSync(CONFIG_DIR, { recursive: true });
     }
     writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
+    chmodSync(TOKEN_FILE, 0o600); // the mode above only applies to a new file
     console.log(`Token saved to ${TOKEN_FILE}`);
 }
 
@@ -69,7 +71,29 @@ async function parseRecordsFile(file: string): Promise<any[]> {
     return records;
 }
 
-async function upsertRecord(client: CloudflareClient, domain: string, content: string, type: string, proxied: boolean, priority?: number, ttl: number = 1) {
+// Cloudflare returns names in lower case with no trailing dot, so compare them that way
+function normalizeName(name: string): string {
+    return name.toLowerCase().replace(/\.$/, '');
+}
+
+function resolveProxied(type: string, ttl: number, requested?: boolean): boolean {
+    if (!['A', 'AAAA', 'CNAME'].includes(type)) {
+        console.log(`Auto-disabling proxy for ${type} record.`);
+        return false;
+    }
+    // Proxied records force TTL to Auto (1)
+    if (requested === undefined) {
+        if (ttl > 1) console.log(`Auto-disabling proxy because custom TTL (${ttl}) was specified.`);
+        return ttl <= 1;
+    }
+    if (requested && ttl > 1) {
+        console.warn(`Warning: Proxied records cannot use custom TTL. Cloudflare will force TTL to Auto (1).`);
+    }
+    return requested;
+}
+
+async function upsertRecord(client: CloudflareClient, name: string, content: string, type: string, proxied: boolean, priority?: number, ttl: number = 1) {
+    const domain = normalizeName(name);
     const zoneId = await client.getZoneId(domain);
     const existingRecords = await client.getDNSRecords(zoneId, domain, type);
     const allowMultiple = ['MX', 'TXT', 'NS', 'SRV'].includes(type);
@@ -86,15 +110,9 @@ async function upsertRecord(client: CloudflareClient, domain: string, content: s
             console.log(`Record match found, skipping: ${domain} ${type}`);
             return;
         }
-        if (!allowMultiple || (allowMultiple && targetRecord.content === content)) {
-            console.log(`Updating existing record ${domain} (${type})...`);
-            await client.updateDNSRecord(zoneId, targetRecord.id, recordData);
-            console.log('Updated.');
-        } else {
-            console.log(`Creating additional record for ${domain} (${type})...`);
-            await client.createDNSRecord(zoneId, recordData);
-            console.log('Created.');
-        }
+        console.log(`Updating existing record ${domain} (${type})...`);
+        await client.updateDNSRecord(zoneId, targetRecord.id, recordData);
+        console.log('Updated.');
     } else {
         console.log(`Creating new record ${domain} (${type})...`);
         await client.createDNSRecord(zoneId, recordData);
@@ -102,18 +120,39 @@ async function upsertRecord(client: CloudflareClient, domain: string, content: s
     }
 }
 
-// Simple CLI parser (no deps needed)
-const args = process.argv.slice(2);
-const command = args[0];
+const argv = process.argv.slice(2);
+const command = argv[0];
 
-function getFlag(name: string): string | undefined {
-    const idx = args.findIndex(a => a === `--${name}`);
-    if (idx !== -1 && args[idx + 1]) return args[idx + 1];
-    return undefined;
+const STRING = { type: 'string' } as const;
+const ADD_FLAGS = { proxied: STRING, ttl: STRING, priority: STRING };
+
+// Any other flag is an error: a misspelled --files would otherwise purge the whole zone
+const COMMAND_FLAGS: Record<string, Record<string, { type: 'string' | 'boolean' }>> = {
+    init: { token: STRING },
+    add: ADD_FLAGS,
+    'add-record': ADD_FLAGS,
+    purge: { files: STRING, tags: STRING, hosts: STRING },
+    redirect: { status: STRING, 'no-preserve-path': { type: 'boolean' } },
+};
+
+function parseNumber(flag: string, value: string): number {
+    if (!/^\d+$/.test(value)) throw new Error(`--${flag} must be a whole number, not "${value}".`);
+    return Number(value);
 }
 
-function hasFlag(name: string): boolean {
-    return args.includes(`--${name}`);
+function parseList(flag: string, value: string | undefined): string[] | undefined {
+    if (value === undefined) return undefined;
+    const items = value.split(',').map(item => item.trim()).filter(Boolean);
+    if (items.length === 0) throw new Error(`--${flag} needs at least one value.`);
+    return items;
+}
+
+function parseHost(value: string): string {
+    const host = normalizeName(value);
+    if (!/^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/.test(host)) {
+        throw new Error(`"${value}" is not a host name. Use one like www.example.com, with no https:// or path.`);
+    }
+    return host;
 }
 
 function showHelp() {
@@ -153,15 +192,22 @@ Options:
 }
 
 async function main() {
-    if (!command || command === '-h' || command === '--help') {
+    if (!command || argv.includes('-h') || argv.includes('--help')) {
         showHelp();
         return;
     }
 
+    const { values, positionals: args } = parseArgs({
+        args: argv.slice(1),
+        options: COMMAND_FLAGS[command] ?? {},
+        allowPositionals: true,
+    });
+    const flags = values as Record<string, string | undefined>;
+
     switch (command) {
         case 'init': {
-            const token = getFlag('token');
-            if (token) saveToken(token);
+            if (flags.token === '') throw new Error('--token needs a value.');
+            if (flags.token) saveToken(flags.token);
             const client = getClient();
             const zones = await client.getAllZones();
             client.saveCache(zones);
@@ -169,48 +215,29 @@ async function main() {
         }
         case 'add':
         case 'add-record': {
-            const domain = args[1];
-            const target = args[2];
-            const type = (args[3] || 'CNAME').toUpperCase();
+            const domain = args[0];
+            const target = args[1];
+            const type = (args[2] || 'CNAME').toUpperCase();
 
             if (!domain || !target) {
                 console.error('Usage: cloudflare-cli add <domain> <target> [type]');
                 process.exit(1);
             }
 
+            const ttl = flags.ttl === undefined ? 1 : parseNumber('ttl', flags.ttl);
+            const priority = flags.priority === undefined ? undefined : parseNumber('priority', flags.priority);
+            if (flags.proxied !== undefined && !['true', 'false'].includes(flags.proxied)) {
+                throw new Error(`--proxied must be true or false, not "${flags.proxied}".`);
+            }
+            const isProxied = resolveProxied(type, ttl, flags.proxied === undefined ? undefined : flags.proxied === 'true');
+
             const client = getClient();
-            const ttl = parseInt(getFlag('ttl') || '1', 10);
-            const priority = getFlag('priority') ? parseInt(getFlag('priority')!, 10) : undefined;
-
-            let isProxied = true;
-            const proxiedFlag = getFlag('proxied');
-
-            // Auto-disable proxy for record types that don't support it
-            if (['MX', 'TXT', 'SRV', 'NS'].includes(type)) {
-                isProxied = false;
-                console.log(`Auto-disabling proxy for ${type} record.`);
-            }
-            // Auto-disable proxy when custom TTL is specified (proxied records force TTL to Auto/1)
-            else if (ttl > 1 && proxiedFlag === undefined) {
-                isProxied = false;
-                console.log(`Auto-disabling proxy because custom TTL (${ttl}) was specified.`);
-            }
-            // Explicit --proxied flag overrides auto-detection
-            else if (proxiedFlag !== undefined) {
-                isProxied = proxiedFlag === 'true';
-                if (isProxied && ttl > 1) {
-                    console.warn(`Warning: Proxied records cannot use custom TTL. Cloudflare will force TTL to Auto (1).`);
-                }
-            }
-
-
-
             console.log(`Processing ${domain} -> ${target} (${type}, proxied: ${isProxied}, ttl: ${ttl})...`);
             await upsertRecord(client, domain, target, type, isProxied, priority, ttl);
             break;
         }
         case 'batch': {
-            const file = args[1];
+            const file = args[0];
             if (!file) {
                 console.error('Usage: cloudflare-cli batch <file>');
                 process.exit(1);
@@ -222,22 +249,19 @@ async function main() {
 
             for (const rec of records) {
                 const type = (rec.type || 'CNAME').toUpperCase();
-                let proxied = rec.proxied;
-                if (proxied === undefined) {
-                    proxied = !['MX', 'TXT', 'SRV', 'NS'].includes(type);
-                }
                 console.log(`Batch Item: ${rec.name} (${type})`);
+                const proxied = resolveProxied(type, rec.ttl ?? 1, rec.proxied);
                 await upsertRecord(client, rec.name, rec.content, type, proxied, rec.priority, rec.ttl);
             }
             break;
         }
         case 'list': {
-            const domain = args[1];
-            const type = args[2]?.toUpperCase();
-            if (!domain) {
+            if (!args[0]) {
                 console.error('Usage: cloudflare-cli list <domain> [type]');
                 process.exit(1);
             }
+            const domain = normalizeName(args[0]);
+            const type = args[1]?.toUpperCase();
 
             const client = getClient();
             const zoneId = await client.getZoneId(domain);
@@ -257,13 +281,13 @@ async function main() {
             break;
         }
         case 'delete': {
-            const domain = args[1];
-            const content = args[2];
-            const type = args[3]?.toUpperCase();
-            if (!domain || !content) {
+            const content = args[1];
+            const type = args[2]?.toUpperCase();
+            if (!args[0] || !content) {
                 console.error('Usage: cloudflare-cli delete <domain> <content> [type]');
                 process.exit(1);
             }
+            const domain = normalizeName(args[0]);
 
             const client = getClient();
             const zoneId = await client.getZoneId(domain);
@@ -282,18 +306,17 @@ async function main() {
             break;
         }
         case 'purge': {
-            const domain = args[1];
-            if (!domain) {
+            if (!args[0]) {
                 console.error('Usage: cloudflare-cli purge <domain>');
                 process.exit(1);
             }
+            const domain = normalizeName(args[0]);
+            const files = parseList('files', flags.files);
+            const tags = parseList('tags', flags.tags);
+            const hosts = parseList('hosts', flags.hosts);
 
             const client = getClient();
             const zoneId = await client.getZoneId(domain);
-
-            const files = getFlag('files')?.split(',');
-            const tags = getFlag('tags')?.split(',');
-            const hosts = getFlag('hosts')?.split(',');
 
             let options: any = undefined;
             if (files || tags || hosts) {
@@ -308,21 +331,21 @@ async function main() {
             break;
         }
         case 'redirect': {
-            const from = args[1];
-            const to = args[2];
-            if (!from || !to) {
+            if (!args[0] || !args[1]) {
                 console.error('Usage: cloudflare-cli redirect <from-host> <to-host>');
                 console.error('Example: cloudflare-cli redirect example.com www.example.com');
                 process.exit(1);
             }
 
+            const from = parseHost(args[0]);
+            const to = parseHost(args[1]);
+            if (from === to) throw new Error(`Redirecting ${from} to itself would loop.`);
+            const statusCode = flags.status === undefined ? 301 : parseNumber('status', flags.status);
+            const preservePath = !flags['no-preserve-path'];
+
             const client = getClient();
             const zoneId = await client.getZoneId(from);
-            const zoneName = from.split('.').slice(-2).join('.');
-            const statusCode = parseInt(getFlag('status') || '301', 10);
-            const preservePath = !hasFlag('no-preserve-path');
-
-            await client.createRedirectRule(zoneId, zoneName, from, to, preservePath, statusCode);
+            await client.createRedirectRule(zoneId, from, to, preservePath, statusCode);
             console.log(`Redirect rule created: ${from} -> ${to} (${statusCode})`);
             break;
         }

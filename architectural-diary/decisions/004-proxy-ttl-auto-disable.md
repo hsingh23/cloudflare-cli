@@ -13,5 +13,5 @@ Cloudflare forces proxied records to TTL Auto (1 second); a custom TTL on a prox
 ## Consequences
 
 - `--ttl` always takes effect: either the record keeps its custom TTL unproxied, or the user is warned.
-- Batch processing inherits the same rules via per-record `proxied` defaults (proxy on unless the type forbids it), though batch records may set `proxied: true` with a custom TTL without the warning path — a known asymmetry.
+- `add` and `batch` share one function (`resolveProxied`), so batch records follow the same rules, warning included.
 - The behavior is documented in three places on purpose (help text, SKILL.md, README) because agents and users both read different subsets of them.
